@@ -15,6 +15,8 @@
   <depend>geometry_msgs</depend>
   <depend>shape_msgs</depend>
   <depend>visualization_msgs</depend>
+  <depend>interactive_markers</depend>
+  <depend>trajectory_msgs</depend>
 
   <!-- Simulation runtime deps (not built against, just launched) -->
   <exec_depend>ur_description</exec_depend>

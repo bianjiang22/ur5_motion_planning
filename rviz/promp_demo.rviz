@@ -227,17 +227,13 @@ Visualization Manager:
         Show Robot Visual: true
       Value: true
       Velocity_Scaling_Factor: 0.1
-    - Class: rviz_default_plugins/Marker
+    - Class: rviz_default_plugins/InteractiveMarkers
       Enabled: true
-      Name: Target Coordinate (red sphere)
-      Namespaces:
-        promp_target: true
-      Topic:
-        Depth: 5
-        Durability Policy: Transient Local
-        History Policy: Keep Last
-        Reliability Policy: Reliable
-        Value: /promp_target
+      Name: Target (draggable red sphere)
+      Interactive Markers Namespace: /promp_target_marker
+      Show Axes: false
+      Show Descriptions: true
+      Show Visual Aids: false
       Value: true
     - Class: rviz_default_plugins/MarkerArray
       Enabled: true

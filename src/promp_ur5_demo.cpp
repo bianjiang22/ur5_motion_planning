@@ -22,6 +22,10 @@
 #include <trajectory_msgs/msg/joint_trajectory_point.hpp>
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
+#include <visualization_msgs/msg/interactive_marker.hpp>
+#include <visualization_msgs/msg/interactive_marker_control.hpp>
+#include <visualization_msgs/msg/interactive_marker_feedback.hpp>
+#include <interactive_markers/interactive_marker_server.hpp>
 
 #include "promp.hpp"
 
@@ -31,6 +35,7 @@
 #include <thread>
 #include <vector>
 #include <cmath>
+#include <mutex>
 
 // ── Constants ──────────────────────────────────────────────────────────────
 static const std::string PLANNING_GROUP = "ur_manipulator";
@@ -57,59 +62,142 @@ static const std::vector<std::vector<double>> KEYFRAMES = {
     { 0.00,  -M_PI/2,  0.00,  -M_PI/2,  0.00,   0.0},   // home
 };
 
-// ── Condition all ProMPs on a new Cartesian target ────────────────────────
-// Seeds the IK solver with the LAST joint config of the mean trajectory so
-// IK always finds the solution closest to what the demos already learned,
-// preventing the solver jumping to a completely different arm configuration
-// when the target shifts by a small amount.
-// std_goal: 1e-6 = hard constraint (EEF stops exactly at target).
-//           IK seeding makes this stable even for small target shifts.
-static bool conditionOnTarget(
+// ── Generate ProMP trajectory that ends at q_target ───────────────────────
+// 1. Finds t_target: the step on the mean where q_target naturally fits.
+// 2. Conditions each ProMP with a VIA-POINT at t_target (addViaPoint).
+//    ProMP via-point conditioning is LOCALIZED: far from t_target the
+//    trajectory stays on the mean, only near t_target does it bend to
+//    pass through q_target.
+// 3. Generates the FULL conditioned trajectory, then TRUNCATES at t_target
+//    so q_target becomes the end point.
+//
+// Result: orange == mean everywhere except a localized bend near the red
+// target, and orange ENDS exactly at q_target.
+static std::vector<Eigen::VectorXd> generateToTarget(
     std::vector<ProMP>& promps,
-    const geometry_msgs::msg::Pose& target_pose,
-    const moveit::core::RobotModelConstPtr& robot_model,
+    const std::vector<Eigen::VectorXd>& mean_traj,
+    const std::vector<double>& q_target,
     const rclcpp::Logger& log,
-    double std_goal = 1e-6)
+    double std_via = 1e-6)
 {
-    moveit::core::RobotState rs(robot_model);
-    const auto* jmg = robot_model->getJointModelGroup(PLANNING_GROUP);
+    int traj_len = static_cast<int>(mean_traj[0].size());
 
-    // Seed IK with the last point of the mean trajectory so the solver
-    // stays in the same joint-space region as the learned demos.
-    std::vector<double> q_seed(promps.size());
-    for (size_t j = 0; j < promps.size(); ++j) {
-        auto traj = promps[j].generateTrajectory(1.0);
-        q_seed[j] = traj(traj.size() - 1);
+    // Step 1: find where q_target sits on the mean trajectory
+    int t_target = 0;
+    double best  = std::numeric_limits<double>::max();
+    for (int t = 0; t < traj_len; ++t) {
+        double dist = 0.0;
+        for (int j = 0; j < N_JOINTS; ++j) {
+            double d = mean_traj[j](t) - q_target[j];
+            dist += d * d;
+        }
+        if (dist < best) { best = dist; t_target = t; }
     }
-    rs.setJointGroupPositions(jmg, q_seed);
-    rs.updateLinkTransforms();
-
-    // IK is seeded near the mean trajectory end — stays in same configuration
-    if (!rs.setFromIK(jmg, target_pose, 0.1)) {
-        RCLCPP_ERROR(log,
-            "conditionOnTarget: IK failed for (%.3f, %.3f, %.3f) — target skipped.",
-            target_pose.position.x,
-            target_pose.position.y,
-            target_pose.position.z);
-        return false;
-    }
-
-    std::vector<double> q_target;
-    rs.copyJointGroupPositions(jmg, q_target);
 
     RCLCPP_INFO(log,
-        "Target (%.3f, %.3f, %.3f) → joints [%.2f, %.2f, %.2f, %.2f, %.2f, %.2f]",
-        target_pose.position.x, target_pose.position.y, target_pose.position.z,
-        q_target[0], q_target[1], q_target[2],
-        q_target[3], q_target[4], q_target[5]);
+        "Target at step %d / %d on mean (dist=%.4f rad) — via-point conditioning...",
+        t_target, traj_len, std::sqrt(best));
 
-    for (int j = 0; j < static_cast<int>(promps.size()); ++j) {
-        promps[j].setGoal(q_target[j], std_goal);
+    // Step 2: condition each ProMP with a localized via-point at t_target
+    for (int j = 0; j < N_JOINTS; ++j) {
+        promps[j].addViaPoint(static_cast<double>(t_target), q_target[j], std_via);
         promps[j].conditionViaPoints();
     }
 
-    RCLCPP_INFO(log, "ProMPs conditioned on new target (std=%.0e).", std_goal);
+    // Step 3: generate the FULL conditioned trajectory, then truncate at t_target
+    std::vector<Eigen::VectorXd> result(N_JOINTS);
+    for (int j = 0; j < N_JOINTS; ++j) {
+        Eigen::VectorXd full = promps[j].generateTrajectory(traj_len);
+        result[j] = full.head(t_target + 1);   // orange ends at q_target
+    }
+
+    return result;
+}
+
+// ── Compute EEF Cartesian pose from joint angles via FK ───────────────────
+static geometry_msgs::msg::Pose jointToCartesian(
+    const std::vector<double>& q,
+    const moveit::core::RobotModelConstPtr& robot_model)
+{
+    moveit::core::RobotState rs(robot_model);
+    const auto* jmg = robot_model->getJointModelGroup(PLANNING_GROUP);
+    rs.setJointGroupPositions(jmg, q);
+    rs.updateLinkTransforms();
+    const Eigen::Isometry3d& tf = rs.getGlobalLinkTransform(EEF_LINK);
+
+    geometry_msgs::msg::Pose pose;
+    pose.position.x = tf.translation().x();
+    pose.position.y = tf.translation().y();
+    pose.position.z = tf.translation().z();
+    pose.orientation.w = 1.0;
+    return pose;
+}
+
+// ── IK: Cartesian pose → joint angles (interactive marker only) ───────────
+// Seeded with q_seed so the solution stays near the current configuration.
+// Returns true and fills q_out on success; false if the pose is unreachable.
+static bool cartesianToJointIK(
+    const geometry_msgs::msg::Pose& pose,
+    const moveit::core::RobotModelConstPtr& robot_model,
+    const std::vector<double>& q_seed,
+    std::vector<double>& q_out)
+{
+    moveit::core::RobotState rs(robot_model);
+    const auto* jmg = robot_model->getJointModelGroup(PLANNING_GROUP);
+    rs.setJointGroupPositions(jmg, q_seed);
+    rs.updateLinkTransforms();
+
+    if (!rs.setFromIK(jmg, pose, 0.1))
+        return false;
+
+    rs.copyJointGroupPositions(jmg, q_out);
     return true;
+}
+
+// ── Build the draggable red-sphere interactive marker ─────────────────────
+static visualization_msgs::msg::InteractiveMarker makeTargetInteractiveMarker(
+    const geometry_msgs::msg::Pose& pose)
+{
+    visualization_msgs::msg::InteractiveMarker im;
+    im.header.frame_id = "base_link";
+    im.name            = "target";
+    im.description     = "ProMP target (drag me)";
+    im.scale           = 0.2;
+    im.pose            = pose;
+
+    // Red sphere visual (always shown)
+    visualization_msgs::msg::Marker sphere;
+    sphere.type    = visualization_msgs::msg::Marker::SPHERE;
+    sphere.scale.x = sphere.scale.y = sphere.scale.z = 0.05;
+    sphere.color.r = 1.0f;
+    sphere.color.g = 0.0f;
+    sphere.color.b = 0.0f;
+    sphere.color.a = 1.0f;
+
+    visualization_msgs::msg::InteractiveMarkerControl sphere_ctrl;
+    sphere_ctrl.always_visible = true;
+    sphere_ctrl.markers.push_back(sphere);
+    sphere_ctrl.interaction_mode =
+        visualization_msgs::msg::InteractiveMarkerControl::NONE;
+    im.controls.push_back(sphere_ctrl);
+
+    // Three MOVE_AXIS drag handles (X red, Y green, Z blue arrows)
+    auto add_axis = [&](double qx, double qy, double qz, const std::string& name) {
+        visualization_msgs::msg::InteractiveMarkerControl c;
+        c.orientation.w = 0.7071068;
+        c.orientation.x = qx * 0.7071068;
+        c.orientation.y = qy * 0.7071068;
+        c.orientation.z = qz * 0.7071068;
+        c.name             = name;
+        c.interaction_mode =
+            visualization_msgs::msg::InteractiveMarkerControl::MOVE_AXIS;
+        im.controls.push_back(c);
+    };
+    add_axis(1, 0, 0, "move_x");
+    add_axis(0, 0, 1, "move_y");   // quaternion (0,0,1) → moves along Y
+    add_axis(0, 1, 0, "move_z");   // quaternion (0,1,0) → moves along Z
+
+    return im;
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -247,79 +335,6 @@ static void publishTrajectoryMarker(
         eef_path.size());
 }
 
-// ── Publish orange LINE_STRIP for the conditioned (new) trajectory ────────
-static void publishConditionedMarker(
-    rclcpp::Node::SharedPtr node,
-    const std::vector<geometry_msgs::msg::Point>& eef_path)
-{
-    auto pub = node->create_publisher<visualization_msgs::msg::Marker>(
-        "/promp_conditioned_trajectory", rclcpp::QoS(1).transient_local());
-
-    visualization_msgs::msg::Marker marker;
-    marker.header.frame_id    = "base_link";
-    marker.header.stamp       = node->now();
-    marker.ns                 = "promp_conditioned";
-    marker.id                 = 0;
-    marker.type               = visualization_msgs::msg::Marker::LINE_STRIP;
-    marker.action             = visualization_msgs::msg::Marker::ADD;
-    marker.pose.orientation.w = 1.0;
-
-    // Orange, 4 mm thick
-    marker.scale.x = 0.004;
-    marker.color.r = 1.0f;
-    marker.color.g = 0.5f;
-    marker.color.b = 0.0f;
-    marker.color.a = 1.0f;
-    marker.points  = eef_path;
-
-    for (int i = 0; i < 5; ++i) {
-        pub->publish(marker);
-        rclcpp::sleep_for(std::chrono::milliseconds(100));
-    }
-
-    RCLCPP_INFO(node->get_logger(),
-        "Orange conditioned trajectory published  (%zu points)  on /promp_conditioned_trajectory",
-        eef_path.size());
-}
-
-// ── Publish red SPHERE marker at the target Cartesian coordinate ──────────
-static void publishTargetMarker(
-    rclcpp::Node::SharedPtr node,
-    const geometry_msgs::msg::Pose& target_pose)
-{
-    auto pub = node->create_publisher<visualization_msgs::msg::Marker>(
-        "/promp_target", rclcpp::QoS(1).transient_local());
-
-    visualization_msgs::msg::Marker marker;
-    marker.header.frame_id    = "base_link";
-    marker.header.stamp       = node->now();
-    marker.ns                 = "promp_target";
-    marker.id                 = 0;
-    marker.type               = visualization_msgs::msg::Marker::SPHERE;
-    marker.action             = visualization_msgs::msg::Marker::ADD;
-    marker.pose               = target_pose;
-
-    // Red sphere, 5 cm diameter
-    marker.scale.x = 0.05;
-    marker.scale.y = 0.05;
-    marker.scale.z = 0.05;
-    marker.color.r = 1.0f;
-    marker.color.g = 0.0f;
-    marker.color.b = 0.0f;
-    marker.color.a = 1.0f;
-
-    for (int i = 0; i < 5; ++i) {
-        pub->publish(marker);
-        rclcpp::sleep_for(std::chrono::milliseconds(100));
-    }
-
-    RCLCPP_INFO(node->get_logger(),
-        "Red target marker published at (%.3f, %.3f, %.3f)",
-        target_pose.position.x,
-        target_pose.position.y,
-        target_pose.position.z);
-}
-
 // ── Publish blue LINE_STRIP markers for every demo trajectory ─────────────
 static void publishDemoMarkers(
     rclcpp::Node::SharedPtr node,
@@ -450,83 +465,146 @@ int main(int argc, char** argv)
     RCLCPP_INFO(logger, "   %d steps  dt=%.2fs  total=%.1fs",
                 steps, DT, steps * DT);
 
-    // ── 3.5 Condition on target → generate new trajectory (orange) ──────────
-    // ↓↓ EDIT THIS POSE to change the target ↓↓
-    geometry_msgs::msg::Pose target_pose;
-    target_pose.orientation.w = 1.0;
-    target_pose.position.x =  0.40;
-    target_pose.position.y = -0.38;
-    target_pose.position.z =  0.45;
-    // ↑↑ ──────────────────────────────────── ↑↑
-
-    // Work on a copy of promps so the green mean is untouched
-    std::vector<ProMP> conditioned_promps = promps;
-    if (!conditionOnTarget(conditioned_promps, target_pose,
-                           move_group.getRobotModel(), logger)) {
-        RCLCPP_ERROR(logger, "IK cancelled — target pose unreachable. Shutting down.");
-        rclcpp::shutdown(); spin_thread.join(); return 1;
-    }
-
-    std::vector<Eigen::VectorXd> cond_traj(N_JOINTS);
-    for (int j = 0; j < N_JOINTS; ++j)
-        cond_traj[j] = conditioned_promps[j].generateTrajectory(1.0);
-
-    RCLCPP_INFO(logger, "   New trajectory conditioned on target generated.");
-
-    // ── 4. Publish markers + save CSV ─────────────────────────────────────
-    RCLCPP_INFO(logger, "==[4/6] Publishing markers, saving CSV...");
-
+    // ── 4. Publish static markers (blue demos + green mean) once ──────────
+    RCLCPP_INFO(logger, "==[4/6] Publishing demo + mean markers...");
     auto eef_mean = computeEEFPath(mean_traj, move_group.getRobotModel());
-    auto eef_cond = computeEEFPath(cond_traj,  move_group.getRobotModel());
+    publishDemoMarkers(node, demos, move_group.getRobotModel());    // blue lines
+    publishTrajectoryMarker(node, eef_mean);                        // green line
 
-    saveEEFPathToCSV(eef_cond, "/tmp/promp_eef_trajectory.csv", logger);
+    // Persistent orange publisher (latched, survives the whole session)
+    auto orange_pub = node->create_publisher<visualization_msgs::msg::Marker>(
+        "/promp_conditioned_trajectory", rclcpp::QoS(1).transient_local());
 
-    publishTargetMarker(node, target_pose);                         // red sphere:  target
-    publishDemoMarkers(node, demos, move_group.getRobotModel());    // blue lines:  demos
-    publishTrajectoryMarker(node, eef_mean);                        // green line:  mean from demos
-    publishConditionedMarker(node, eef_cond);                       // orange line: new trajectory
+    auto publishOrange = [&](const std::vector<geometry_msgs::msg::Point>& path) {
+        visualization_msgs::msg::Marker m;
+        m.header.frame_id    = "base_link";
+        m.header.stamp       = node->now();
+        m.ns                 = "promp_conditioned";
+        m.id                 = 0;
+        m.type               = visualization_msgs::msg::Marker::LINE_STRIP;
+        m.action             = visualization_msgs::msg::Marker::ADD;
+        m.pose.orientation.w = 1.0;
+        m.scale.x = 0.004;
+        m.color.r = 1.0f; m.color.g = 0.5f; m.color.b = 0.0f; m.color.a = 1.0f;
+        m.points  = path;
+        orange_pub->publish(m);
+    };
 
-    // ── 5. Execute the new conditioned trajectory on UR5 ─────────────────
-    RCLCPP_INFO(logger, "==[5/6] Executing conditioned trajectory on UR5...");
+    // ── 5. Interactive target: drag red sphere → regenerate + execute ─────
+    // Default target (joint space) — also the marker's start position.
+    std::vector<double> q_target = {
+        M_PI/4, -M_PI/3, M_PI/2, -M_PI/6, -M_PI/2, 0.0
+    };
+    const std::vector<double> HOME = {0.0, -M_PI/2, 0.0, -M_PI/2, 0.0, 0.0};
 
-    std::vector<double> q_start(N_JOINTS);
-    for (int j = 0; j < N_JOINTS; ++j)
-        q_start[j] = cond_traj[j](0);
+    // Execute a trajectory: reset arm to HOME, then trace orange to target.
+    auto executeTraj = [&](const std::vector<Eigen::VectorXd>& traj) {
+        std::vector<double> q0(N_JOINTS);
+        for (int j = 0; j < N_JOINTS; ++j) q0[j] = traj[j](0);
 
-    moveit::planning_interface::MoveGroupInterface::Plan plan;
-    move_group.setStartStateToCurrentState();
-    move_group.setJointValueTarget(q_start);
-    if (move_group.plan(plan) ==
-        moveit::planning_interface::MoveItErrorCode::SUCCESS) {
-        RCLCPP_INFO(logger, "   Moving to trajectory start...");
-        move_group.execute(plan);
+        move_group.setStartStateToCurrentState();
+        move_group.setJointValueTarget(q0);
+        moveit::planning_interface::MoveGroupInterface::Plan home_plan;
+        if (move_group.plan(home_plan) ==
+            moveit::planning_interface::MoveItErrorCode::SUCCESS)
+            move_group.execute(home_plan);
+        rclcpp::sleep_for(std::chrono::milliseconds(400));
+
+        const int n = static_cast<int>(traj[0].size());
+        moveit_msgs::msg::RobotTrajectory rt;
+        rt.joint_trajectory.joint_names = JOINT_NAMES;
+        for (int i = 0; i < n; ++i) {
+            trajectory_msgs::msg::JointTrajectoryPoint pt;
+            for (int j = 0; j < N_JOINTS; ++j)
+                pt.positions.push_back(traj[j](i));
+            double t_sec = i * DT;
+            pt.time_from_start.sec     = static_cast<int32_t>(t_sec);
+            pt.time_from_start.nanosec =
+                static_cast<uint32_t>((t_sec - pt.time_from_start.sec) * 1e9);
+            rt.joint_trajectory.points.push_back(pt);
+        }
+        moveit::planning_interface::MoveGroupInterface::Plan promp_plan;
+        promp_plan.trajectory_ = rt;
+        move_group.execute(promp_plan);
+    };
+
+    // Regenerate orange for a dragged Cartesian target, then execute it.
+    auto regenerateAndExecute = [&](const geometry_msgs::msg::Pose& tpose) {
+        std::vector<double> q_new;
+        if (!cartesianToJointIK(tpose, move_group.getRobotModel(), q_target, q_new)) {
+            RCLCPP_WARN(logger,
+                "IK failed for dragged target (%.3f, %.3f, %.3f) — keeping previous.",
+                tpose.position.x, tpose.position.y, tpose.position.z);
+            return;
+        }
+        q_target = q_new;
+
+        std::vector<ProMP> cp = promps;
+        auto traj = generateToTarget(cp, mean_traj, q_new, logger);
+        auto eef  = computeEEFPath(traj, move_group.getRobotModel());
+
+        publishOrange(eef);
+        saveEEFPathToCSV(eef, "/tmp/promp_eef_trajectory.csv", logger);
+        RCLCPP_INFO(logger, "Orange regenerated for new target — executing...");
+        executeTraj(traj);
+    };
+
+    // Initial orange (default target)
+    {
+        std::vector<ProMP> cp = promps;
+        auto traj = generateToTarget(cp, mean_traj, q_target, logger);
+        publishOrange(computeEEFPath(traj, move_group.getRobotModel()));
     }
-    rclcpp::sleep_for(std::chrono::milliseconds(500));
 
-    // Build and execute RobotTrajectory
-    moveit_msgs::msg::RobotTrajectory robot_traj;
-    robot_traj.joint_trajectory.joint_names = JOINT_NAMES;
-    for (int i = 0; i < steps; ++i) {
-        trajectory_msgs::msg::JointTrajectoryPoint pt;
-        for (int j = 0; j < N_JOINTS; ++j)
-            pt.positions.push_back(cond_traj[j](i));
-        double t_sec = i * DT;
-        pt.time_from_start.sec    = static_cast<int32_t>(t_sec);
-        pt.time_from_start.nanosec =
-            static_cast<uint32_t>((t_sec - pt.time_from_start.sec) * 1e9);
-        robot_traj.joint_trajectory.points.push_back(pt);
+    // Interactive marker server + draggable red sphere
+    interactive_markers::InteractiveMarkerServer server("promp_target_marker", node);
+
+    geometry_msgs::msg::Pose latest_pose;
+    bool   drag_pending = false;
+    std::chrono::steady_clock::time_point last_update;
+    std::mutex mtx;
+
+    auto init_pose = jointToCartesian(q_target, move_group.getRobotModel());
+    auto im = makeTargetInteractiveMarker(init_pose);
+
+    // RViz sends POSE_UPDATE (1) during drag and MOUSE_DOWN (4), but NOT
+    // MOUSE_UP for MOVE_AXIS controls. So we register the DEFAULT callback
+    // (all events) and store the latest pose on every POSE_UPDATE / MOUSE_UP.
+    server.insert(im,
+        [&](visualization_msgs::msg::InteractiveMarkerFeedback::ConstSharedPtr fb) {
+            using FB = visualization_msgs::msg::InteractiveMarkerFeedback;
+            if (fb->event_type == FB::POSE_UPDATE || fb->event_type == FB::MOUSE_UP) {
+                std::lock_guard<std::mutex> lk(mtx);
+                latest_pose  = fb->pose;
+                last_update  = std::chrono::steady_clock::now();
+                drag_pending = true;
+            }
+        });
+    server.applyChanges();
+
+    RCLCPP_INFO(logger,
+        "==[5/6] Ready. Drag the RED SPHERE in RViz, then release and wait.");
+
+    // ── 6. Debounced interactive loop ─────────────────────────────────────
+    // Trigger regeneration once the drag SETTLES (no new pose for 600 ms),
+    // so a single drag produces a single regenerate+execute.
+    while (rclcpp::ok()) {
+        geometry_msgs::msg::Pose p;
+        bool go = false;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (drag_pending) {
+                auto idle = std::chrono::steady_clock::now() - last_update;
+                if (idle > std::chrono::milliseconds(600)) {
+                    p = latest_pose;
+                    drag_pending = false;
+                    go = true;
+                }
+            }
+        }
+        if (go) regenerateAndExecute(p);
+        rclcpp::sleep_for(std::chrono::milliseconds(100));
     }
-
-    moveit::planning_interface::MoveGroupInterface::Plan promp_plan;
-    promp_plan.trajectory_ = robot_traj;
-    auto result = move_group.execute(promp_plan);
-
-    if (result == moveit::planning_interface::MoveItErrorCode::SUCCESS)
-        RCLCPP_INFO(logger, "ProMP trajectory executed successfully.");
-    else
-        RCLCPP_WARN(logger, "Execution returned code %d.", result.val);
-
-    RCLCPP_INFO(logger, "Demo complete.");
 
     rclcpp::shutdown();
     spin_thread.join();

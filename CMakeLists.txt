@@ -17,6 +17,7 @@ find_package(geometry_msgs REQUIRED)
 find_package(shape_msgs REQUIRED)
 find_package(trajectory_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
+find_package(interactive_markers REQUIRED)
 find_package(Eigen3 REQUIRED)
 
 # ── motion_planning_node ───────────────────────────────────────────────────
@@ -50,6 +51,7 @@ ament_target_dependencies(promp_ur5_demo
   shape_msgs
   trajectory_msgs
   visualization_msgs
+  interactive_markers
 )
 
 # ── Install ────────────────────────────────────────────────────────────────
