@@ -232,7 +232,7 @@ Visualization Manager:
       Name: Target (draggable red sphere)
       Interactive Markers Namespace: /promp_target_marker
       Show Axes: false
-      Show Descriptions: true
+      Show Descriptions: false
       Show Visual Aids: false
       Value: true
     - Class: rviz_default_plugins/MarkerArray

@@ -31,6 +31,8 @@
 
 #include <Eigen/Dense>
 #include <fstream>
+#include <sstream>
+#include <iomanip>
 #include <random>
 #include <thread>
 #include <vector>
@@ -44,7 +46,9 @@ static const std::string EEF_LINK       = "tool0";
 static const int    N_JOINTS  = 6;
 static const int    N_DEMOS   = 10;
 static const int    TRAJ_LEN  = 100;
-static const int    N_RBF     = 15;
+static const int    N_RBF     = 15;   // basis functions for the ProMP MEAN
+                                      // (target adaptation now uses an explicit
+                                      // localized blend, not via-point conditioning)
 static const double NOISE_STD = 0.03;
 static const double DT        = 0.08;
 
@@ -62,53 +66,110 @@ static const std::vector<std::vector<double>> KEYFRAMES = {
     { 0.00,  -M_PI/2,  0.00,  -M_PI/2,  0.00,   0.0},   // home
 };
 
-// ── Generate ProMP trajectory that ends at q_target ───────────────────────
-// 1. Finds t_target: the step on the mean where q_target naturally fits.
-// 2. Conditions each ProMP with a VIA-POINT at t_target (addViaPoint).
-//    ProMP via-point conditioning is LOCALIZED: far from t_target the
-//    trajectory stays on the mean, only near t_target does it bend to
-//    pass through q_target.
-// 3. Generates the FULL conditioned trajectory, then TRUNCATES at t_target
-//    so q_target becomes the end point.
-//
-// Result: orange == mean everywhere except a localized bend near the red
-// target, and orange ENDS exactly at q_target.
+// ── Logging helpers ───────────────────────────────────────────────────────
+// Format an Eigen matrix into a readable multi-line string.
+static std::string matToStr(const Eigen::MatrixXd& M, int prec = 4)
+{
+    Eigen::IOFormat fmt(prec, 0, ", ", "\n              ", "[", "]");
+    std::stringstream ss;
+    ss << M.format(fmt);
+    return ss.str();
+}
+
+// Log the weight mean mu_w and covariance Sigma_w for every joint's ProMP.
+// 'stage' labels the moment (e.g. "TRAINING" or "AFTER VIA-POINT").
+static void logCovariances(std::vector<ProMP>& promps,
+                           const std::string& stage,
+                           const rclcpp::Logger& log)
+{
+    for (int j = 0; j < N_JOINTS; ++j) {
+        Eigen::VectorXd mu  = promps[j].getWeights();
+        Eigen::MatrixXd cov = promps[j].getCovariance();
+        RCLCPP_INFO(log,
+            "[%s] joint %d  mu_w (%ld) :\n%s",
+            stage.c_str(), j, static_cast<long>(mu.size()),
+            matToStr(mu.transpose()).c_str());
+        RCLCPP_INFO(log,
+            "[%s] joint %d  Sigma_w (%ldx%ld)  trace=%.4e :\n%s",
+            stage.c_str(), j,
+            static_cast<long>(cov.rows()), static_cast<long>(cov.cols()),
+            cov.trace(),
+            matToStr(cov).c_str());
+    }
+}
+
+// ── Generate trajectory that ends at q_target (explicit localized blend) ──
+// 1. Finds t_target: the mean step whose END-EFFECTOR (tool0) Cartesian
+//    position is closest to the target point in 3D space.
+// 2. Builds the trajectory as  G(t) = M(t) + w(t) * (q_target - M(t_target)),
+//    where w(t) is a smooth window:
+//        w = 0          for t <= t_target - WINDOW   (front follows mean)
+//        w : 0 -> 1     smoothstep over the last WINDOW steps (local arc)
+//        w = 1          at t_target                  (orange hits target)
+//    This guarantees: front == mean, a localized smooth arc near the target,
+//    no ringing / floor-diving, and the end lands exactly on q_target.
 static std::vector<Eigen::VectorXd> generateToTarget(
-    std::vector<ProMP>& promps,
     const std::vector<Eigen::VectorXd>& mean_traj,
+    const std::vector<geometry_msgs::msg::Point>& eef_mean,  // mean EEF path
+    const geometry_msgs::msg::Point& target_pos,             // target in 3D
     const std::vector<double>& q_target,
     const rclcpp::Logger& log,
-    double std_via = 1e-6)
+    int window_steps = 30)                                   // arc width (steps)
 {
     int traj_len = static_cast<int>(mean_traj[0].size());
 
-    // Step 1: find where q_target sits on the mean trajectory
+    // Step 1: closest mean step by END-EFFECTOR Cartesian position
     int t_target = 0;
     double best  = std::numeric_limits<double>::max();
     for (int t = 0; t < traj_len; ++t) {
-        double dist = 0.0;
-        for (int j = 0; j < N_JOINTS; ++j) {
-            double d = mean_traj[j](t) - q_target[j];
-            dist += d * d;
-        }
+        double dx = eef_mean[t].x - target_pos.x;
+        double dy = eef_mean[t].y - target_pos.y;
+        double dz = eef_mean[t].z - target_pos.z;
+        double dist = dx*dx + dy*dy + dz*dz;
         if (dist < best) { best = dist; t_target = t; }
     }
 
+    const int t_start = std::max(0, t_target - window_steps);
+    const int denom   = std::max(1, t_target - t_start);
+
     RCLCPP_INFO(log,
-        "Target at step %d / %d on mean (dist=%.4f rad) — via-point conditioning...",
-        t_target, traj_len, std::sqrt(best));
+        "Target at step %d / %d on mean (EEF dist=%.4f m) — blend over steps [%d..%d]...",
+        t_target, traj_len, std::sqrt(best), t_start, t_target);
 
-    // Step 2: condition each ProMP with a localized via-point at t_target
-    for (int j = 0; j < N_JOINTS; ++j) {
-        promps[j].addViaPoint(static_cast<double>(t_target), q_target[j], std_via);
-        promps[j].conditionViaPoints();
-    }
-
-    // Step 3: generate the FULL conditioned trajectory, then truncate at t_target
+    // Step 2: explicit localized blend, per joint
     std::vector<Eigen::VectorXd> result(N_JOINTS);
     for (int j = 0; j < N_JOINTS; ++j) {
-        Eigen::VectorXd full = promps[j].generateTrajectory(traj_len);
-        result[j] = full.head(t_target + 1);   // orange ends at q_target
+        result[j] = Eigen::VectorXd(t_target + 1);
+        const double offset = q_target[j] - mean_traj[j](t_target);
+        for (int t = 0; t <= t_target; ++t) {
+            double w;
+            if (t <= t_start) {
+                w = 0.0;                                   // front: follow mean
+            } else {
+                double u = static_cast<double>(t - t_start) / denom;  // 0..1
+                w = u * u * (3.0 - 2.0 * u);               // smoothstep
+            }
+            if (t == t_target) w = 1.0;                    // exact target at end
+            result[j](t) = mean_traj[j](t) + w * offset;
+        }
+    }
+
+    // LOG (RED): per-joint angle difference between the regenerated (G) and
+    // mean (M) trajectories, max over the overlapping steps [0 .. t_target].
+    {
+        std::stringstream ss;
+        ss << "\033[1;31m[G - M] max joint deviation over " << (t_target + 1)
+           << " steps:  ";
+        for (int j = 0; j < N_JOINTS; ++j) {
+            double maxd = 0.0;
+            for (int t = 0; t <= t_target; ++t)
+                maxd = std::max(maxd, std::abs(result[j](t) - mean_traj[j](t)));
+            ss << "j" << j << "="
+               << std::fixed << std::setprecision(3) << maxd << "rad/"
+               << std::setprecision(1) << (maxd * 180.0 / M_PI) << "deg  ";
+        }
+        ss << "\033[0m";
+        RCLCPP_INFO(log, "%s", ss.str().c_str());
     }
 
     return result;
@@ -130,6 +191,29 @@ static geometry_msgs::msg::Pose jointToCartesian(
     pose.position.y = tf.translation().y();
     pose.position.z = tf.translation().z();
     pose.orientation.w = 1.0;
+    return pose;
+}
+
+// ── FK pose WITH real end-effector orientation (for IK orientation fix) ───
+static geometry_msgs::msg::Pose jointToPoseFull(
+    const std::vector<double>& q,
+    const moveit::core::RobotModelConstPtr& robot_model)
+{
+    moveit::core::RobotState rs(robot_model);
+    const auto* jmg = robot_model->getJointModelGroup(PLANNING_GROUP);
+    rs.setJointGroupPositions(jmg, q);
+    rs.updateLinkTransforms();
+    const Eigen::Isometry3d& tf = rs.getGlobalLinkTransform(EEF_LINK);
+
+    geometry_msgs::msg::Pose pose;
+    pose.position.x = tf.translation().x();
+    pose.position.y = tf.translation().y();
+    pose.position.z = tf.translation().z();
+    Eigen::Quaterniond qq(tf.rotation());
+    pose.orientation.x = qq.x();
+    pose.orientation.y = qq.y();
+    pose.orientation.z = qq.z();
+    pose.orientation.w = qq.w();
     return pose;
 }
 
@@ -161,7 +245,7 @@ static visualization_msgs::msg::InteractiveMarker makeTargetInteractiveMarker(
     visualization_msgs::msg::InteractiveMarker im;
     im.header.frame_id = "base_link";
     im.name            = "target";
-    im.description     = "ProMP target (drag me)";
+    im.description     = "";   // no floating text label on screen
     im.scale           = 0.2;
     im.pose            = pose;
 
@@ -428,8 +512,10 @@ int main(int argc, char** argv)
     const std::vector<std::vector<double>> keyframes = KEYFRAMES;
     //    ↑↑ or replace KEYFRAMES with your own vector of joint configs  ↑↑
 
-    RCLCPP_INFO(logger, "==[0/6] Keyframes loaded (%zu configs, joint space).",
-                keyframes.size());
+    RCLCPP_INFO(logger,
+        "==[0/6] Keyframes loaded: number of keyframes = %zu  (=> %zu segments, joint space).",
+        keyframes.size(),
+        keyframes.size() > 0 ? keyframes.size() - 1 : 0);
 
     // ── 1. Generate synthetic demonstrations ──────────────────────────────
     RCLCPP_INFO(logger,
@@ -451,6 +537,9 @@ int main(int argc, char** argv)
             data.row(d) = demos[d].row(j);
         promps.emplace_back(data, N_RBF, std_bf);
     }
+
+    // LOG: weight covariance Sigma_w right after training (before any via-point)
+    logCovariances(promps, "TRAINING", logger);
 
     // ── 3. Generate mean trajectory from all demos ────────────────────────
     // generateTrajectory(1.0) returns Φ·μ_w — the pure mean learned from
@@ -530,8 +619,32 @@ int main(int argc, char** argv)
 
     // Regenerate orange for a dragged Cartesian target, then execute it.
     auto regenerateAndExecute = [&](const geometry_msgs::msg::Pose& tpose) {
+        // ── Orientation fix ──────────────────────────────────────────────
+        // The marker is world-aligned (identity orientation), but the mean
+        // trajectory's wrist is NOT at identity. Solving IK with identity
+        // orientation returns a joint config far from the mean even for a
+        // point ON the mean. So we: (1) find the nearest mean step by
+        // POSITION, (2) take the mean's orientation there, (3) solve IK with
+        // (dragged position, mean orientation), seeded at the mean config.
+        // → a target on the mean yields the mean's joint config (orange=mean).
+        int t_near = 0;
+        double best = std::numeric_limits<double>::max();
+        for (int t = 0; t < static_cast<int>(eef_mean.size()); ++t) {
+            double dx = eef_mean[t].x - tpose.position.x;
+            double dy = eef_mean[t].y - tpose.position.y;
+            double dz = eef_mean[t].z - tpose.position.z;
+            double d  = dx*dx + dy*dy + dz*dz;
+            if (d < best) { best = d; t_near = t; }
+        }
+        std::vector<double> q_mean(N_JOINTS);
+        for (int j = 0; j < N_JOINTS; ++j) q_mean[j] = mean_traj[j](t_near);
+
+        geometry_msgs::msg::Pose ik_pose;
+        ik_pose.position    = tpose.position;                                  // dragged position
+        ik_pose.orientation = jointToPoseFull(q_mean, move_group.getRobotModel()).orientation; // mean orientation
+
         std::vector<double> q_new;
-        if (!cartesianToJointIK(tpose, move_group.getRobotModel(), q_target, q_new)) {
+        if (!cartesianToJointIK(ik_pose, move_group.getRobotModel(), q_mean, q_new)) {
             RCLCPP_WARN(logger,
                 "IK failed for dragged target (%.3f, %.3f, %.3f) — keeping previous.",
                 tpose.position.x, tpose.position.y, tpose.position.z);
@@ -539,8 +652,8 @@ int main(int argc, char** argv)
         }
         q_target = q_new;
 
-        std::vector<ProMP> cp = promps;
-        auto traj = generateToTarget(cp, mean_traj, q_new, logger);
+        // t_target uses the dragged EEF position; blend offset uses q_new (joints)
+        auto traj = generateToTarget(mean_traj, eef_mean, tpose.position, q_new, logger);
         auto eef  = computeEEFPath(traj, move_group.getRobotModel());
 
         publishOrange(eef);
@@ -551,8 +664,8 @@ int main(int argc, char** argv)
 
     // Initial orange (default target)
     {
-        std::vector<ProMP> cp = promps;
-        auto traj = generateToTarget(cp, mean_traj, q_target, logger);
+        auto tpos = jointToCartesian(q_target, move_group.getRobotModel()).position;
+        auto traj = generateToTarget(mean_traj, eef_mean, tpos, q_target, logger);
         publishOrange(computeEEFPath(traj, move_group.getRobotModel()));
     }
 
