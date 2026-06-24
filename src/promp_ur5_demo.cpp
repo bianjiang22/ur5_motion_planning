@@ -52,6 +52,11 @@ static const int    N_RBF     = 15;   // basis functions for the ProMP MEAN
 static const double NOISE_STD = 0.03;
 static const double DT        = 0.08;
 
+// Target-adaptation mode for generateToTarget():
+//   true  → masked ProMP kernel  G = M + [k(t)·m(t)]·offset  (statistical shape, masked local)
+//   false → explicit smoothstep window  G = M + w(t)·offset  (hand-designed bump)
+static const bool   USE_MASKED_KERNEL = true;
+
 static const std::vector<std::string> JOINT_NAMES = {
     "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
     "wrist_1_joint",      "wrist_2_joint",       "wrist_3_joint"
@@ -98,23 +103,25 @@ static void logCovariances(std::vector<ProMP>& promps,
     }
 }
 
-// ── Generate trajectory that ends at q_target (explicit localized blend) ──
-// 1. Finds t_target: the mean step whose END-EFFECTOR (tool0) Cartesian
-//    position is closest to the target point in 3D space.
-// 2. Builds the trajectory as  G(t) = M(t) + w(t) * (q_target - M(t_target)),
-//    where w(t) is a smooth window:
-//        w = 0          for t <= t_target - WINDOW   (front follows mean)
-//        w : 0 -> 1     smoothstep over the last WINDOW steps (local arc)
-//        w = 1          at t_target                  (orange hits target)
-//    This guarantees: front == mean, a localized smooth arc near the target,
-//    no ringing / floor-diving, and the end lands exactly on q_target.
+// ── Generate trajectory that ends at q_target ─────────────────────────────
+// 1. t_target = mean step whose END-EFFECTOR is closest (3D) to the target.
+// 2. G_j(t) = M_j(t) + factor_j(t) * (q_target_j - M_j(t_target)) ,  t<=t_target
+//    where factor_j(t) is, depending on USE_MASKED_KERNEL:
+//      • masked ProMP kernel :  K_j(t)·m(t)
+//          K_j(t) = ProMP influence kernel  Φᵀ Σ_w ψ*/(σ_v²+ψ*ᵀΣ_w ψ*),
+//                   normalized so K_j(t_target)=1  (carries the statistical shape)
+//          m(t)   = smooth mask: 0 before (t_target−WINDOW), smoothstep→1 at t_target
+//                   (forces the front onto the mean and kills the kernel's tail)
+//      • explicit window     :  w(t) = smoothstep bump (hand-designed)
+//    Both guarantee front==mean, a localized arc, and the end lands on q_target.
 static std::vector<Eigen::VectorXd> generateToTarget(
+    std::vector<ProMP>& promps,                              // for the ProMP kernel
     const std::vector<Eigen::VectorXd>& mean_traj,
     const std::vector<geometry_msgs::msg::Point>& eef_mean,  // mean EEF path
     const geometry_msgs::msg::Point& target_pos,             // target in 3D
     const std::vector<double>& q_target,
     const rclcpp::Logger& log,
-    int window_steps = 30)                                   // arc width (steps)
+    int window_steps = 10)                                   // arc/mask width (steps before target)
 {
     int traj_len = static_cast<int>(mean_traj[0].size());
 
@@ -133,24 +140,43 @@ static std::vector<Eigen::VectorXd> generateToTarget(
     const int denom   = std::max(1, t_target - t_start);
 
     RCLCPP_INFO(log,
-        "Target at step %d / %d on mean (EEF dist=%.4f m) — blend over steps [%d..%d]...",
-        t_target, traj_len, std::sqrt(best), t_start, t_target);
+        "Target at step %d / %d (EEF dist=%.4f m) — %s over steps [%d..%d]...",
+        t_target, traj_len, std::sqrt(best),
+        USE_MASKED_KERNEL ? "masked ProMP kernel" : "smoothstep window",
+        t_start, t_target);
 
-    // Step 2: explicit localized blend, per joint
+    // smooth mask m(t): 0 before t_start, smoothstep up to 1 at t_target
+    auto mask = [&](int t) -> double {
+        if (t <= t_start)  return 0.0;
+        if (t >= t_target) return 1.0;
+        double u = static_cast<double>(t - t_start) / denom;
+        return u * u * (3.0 - 2.0 * u);
+    };
+
+    // Step 2: per-joint blend
     std::vector<Eigen::VectorXd> result(N_JOINTS);
     for (int j = 0; j < N_JOINTS; ++j) {
         result[j] = Eigen::VectorXd(t_target + 1);
         const double offset = q_target[j] - mean_traj[j](t_target);
+
+        // Precompute the normalized ProMP kernel K_j(t) if in kernel mode.
+        Eigen::VectorXd kfac;
+        if (USE_MASKED_KERNEL) {
+            Eigen::MatrixXd phi = promps[j].getBasisFunction();   // N x T
+            Eigen::MatrixXd Sw  = promps[j].getCovariance();      // N x N
+            Eigen::VectorXd psi = phi.col(t_target);              // N
+            Eigen::VectorXd Swpsi = Sw * psi;                     // N
+            double den   = 1e-8 + psi.dot(Swpsi);                 // σ_v² + ψ*ᵀΣ_wψ*
+            Eigen::VectorXd kvec = (phi.transpose() * Swpsi) / den;   // T  (k(t))
+            double kstar = kvec(t_target);
+            if (std::abs(kstar) < 1e-9) kstar = 1.0;
+            kfac = kvec / kstar;                                  // K(t_target)=1
+        }
+
         for (int t = 0; t <= t_target; ++t) {
-            double w;
-            if (t <= t_start) {
-                w = 0.0;                                   // front: follow mean
-            } else {
-                double u = static_cast<double>(t - t_start) / denom;  // 0..1
-                w = u * u * (3.0 - 2.0 * u);               // smoothstep
-            }
-            if (t == t_target) w = 1.0;                    // exact target at end
-            result[j](t) = mean_traj[j](t) + w * offset;
+            if (t == t_target) { result[j](t) = q_target[j]; continue; }  // exact target
+            double factor = USE_MASKED_KERNEL ? (kfac(t) * mask(t)) : mask(t);
+            result[j](t) = mean_traj[j](t) + factor * offset;
         }
     }
 
@@ -653,7 +679,7 @@ int main(int argc, char** argv)
         q_target = q_new;
 
         // t_target uses the dragged EEF position; blend offset uses q_new (joints)
-        auto traj = generateToTarget(mean_traj, eef_mean, tpose.position, q_new, logger);
+        auto traj = generateToTarget(promps, mean_traj, eef_mean, tpose.position, q_new, logger);
         auto eef  = computeEEFPath(traj, move_group.getRobotModel());
 
         publishOrange(eef);
@@ -665,7 +691,7 @@ int main(int argc, char** argv)
     // Initial orange (default target)
     {
         auto tpos = jointToCartesian(q_target, move_group.getRobotModel()).position;
-        auto traj = generateToTarget(mean_traj, eef_mean, tpos, q_target, logger);
+        auto traj = generateToTarget(promps, mean_traj, eef_mean, tpos, q_target, logger);
         publishOrange(computeEEFPath(traj, move_group.getRobotModel()));
     }
 
